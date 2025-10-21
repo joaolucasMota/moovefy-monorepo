@@ -1,0 +1,142 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15
+    container_name: moovefy-postgres
+    environment:
+      POSTGRES_DB: moovefy
+      POSTGRES_USER: moovefy_user
+      POSTGRES_PASSWORD: moovefy_password
+      POSTGRES_MULTIPLE_DATABASES: keycloak
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./moovefy/scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init-moovefy.sql
+      - ./moovefy/scripts/init-multiple-databases.sh:/docker-entrypoint-initdb.d/02-init-multiple-databases.sh
+    networks:
+      - moovefy-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U moovefy_user -d moovefy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: moovefy-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - moovefy-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Keycloak Authentication
+  keycloak:
+    image: quay.io/keycloak/keycloak:23.0
+    container_name: moovefy-keycloak
+    command: start-dev
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin123
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://postgres:5432/keycloak
+      - KC_DB_USERNAME=moovefy_user
+      - KC_DB_PASSWORD=moovefy_password
+      - KC_HOSTNAME=localhost:8180
+      - KC_HOSTNAME_STRICT=false
+      - KC_HTTP_ENABLED=true
+      - KC_PROXY=edge
+    ports:
+      - "8180:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - moovefy-network
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+
+  # Keycloak Initialization
+  keycloak-init:
+    image: alpine:latest
+    container_name: moovefy-keycloak-init
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    networks:
+      - moovefy-network
+    volumes:
+      - ./moovefy/scripts/init-keycloak.sh:/init-keycloak.sh
+    command: >
+      sh -c "
+        apk add --no-cache curl &&
+        chmod +x /init-keycloak.sh &&
+        /init-keycloak.sh &&
+        echo 'Keycloak configurado com sucesso!' &&
+        exit 0
+      "
+    restart: "no"
+
+  # Backend API (.NET)
+  moovefy-api:
+    build:
+      context: ./moovefy
+      dockerfile: Dockerfile
+    container_name: moovefy-api
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+      - ConnectionStrings__DefaultConnection=Host=postgres;Port=5432;Database=moovefy;Username=moovefy_user;Password=moovefy_password
+      - ConnectionStrings__Redis=redis:6379
+      - Keycloak__Authority=http://keycloak:8080/realms/moovefy
+      - Keycloak__Audience=moovefy-api
+      - Keycloak__RequireHttpsMetadata=false
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - moovefy-network
+
+  # Frontend (Next.js)
+  moovefy-portal:
+    build:
+      context: ./moovefy-portal
+      dockerfile: Dockerfile
+    container_name: moovefy-portal
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_API_URL=http://moovefy-api:8080
+      - NEXT_PUBLIC_KEYCLOAK_URL=http://localhost:8180
+      - NEXT_PUBLIC_KEYCLOAK_REALM=moovefy
+      - NEXT_PUBLIC_KEYCLOAK_CLIENT_ID=moovefy-portal
+    ports:
+      - "3000:3000"
+    depends_on:
+      - moovefy-api
+    networks:
+      - moovefy-network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  moovefy-network:
+    driver: bridge
+
